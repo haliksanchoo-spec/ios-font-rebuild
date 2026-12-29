@@ -7,7 +7,7 @@ from fontTools.ttLib.tables._g_l_y_f import Glyph, GlyphCoordinates
 
 BASE_FONT = "iOS Bold Font TANN.ttf"
 EMOJI_FONT = "fonts/emoji.ttf"
-OUT_FONT = "build/iOS_Bold_Emoji264_merged.ttf"
+OUT_FONT = "build/iOS_Bold_Emoji264_R1.ttf"
 
 
 def scale_glyph(orig_glyph, base_glyf, scale, name_map):
@@ -15,15 +15,16 @@ def scale_glyph(orig_glyph, base_glyf, scale, name_map):
     g = copy.deepcopy(orig_glyph)
 
     if g.numberOfContours > 0 and getattr(g, "coordinates", None):
-        g.coordinates = GlyphCoordinates(
-            [(round(x * scale), round(y * scale)) for x, y in g.coordinates]
-        )
+        if scale != 1.0:
+            g.coordinates = GlyphCoordinates(
+                [(round(x * scale), round(y * scale)) for x, y in g.coordinates]
+            )
         g.program = ttProgram.Program()
         g.program.fromBytecode(b"")
     elif g.isComposite():
         for comp in g.components:
             comp.glyphName = name_map.get(comp.glyphName, ".notdef")
-            if comp.flags & 0x0002:  # ARGS_ARE_XY_VALUES
+            if scale != 1.0 and (comp.flags & 0x0002):  # ARGS_ARE_XY_VALUES
                 comp.x = round(comp.x * scale)
                 comp.y = round(comp.y * scale)
                 if not (-128 <= comp.x <= 127 and -128 <= comp.y <= 127):
@@ -33,6 +34,18 @@ def scale_glyph(orig_glyph, base_glyf, scale, name_map):
         g.program.fromBytecode(b"")
 
     return g
+
+
+def dump_cmap_info(label, font):
+    print(f"{label} cmap subtables:")
+    for st in font["cmap"].tables:
+        if st.format == 14:
+            print(f"  plat={st.platformID} enc={st.platEncID} fmt=14 (UVS)")
+        else:
+            print(
+                f"  plat={st.platformID} enc={st.platEncID} fmt={st.format} "
+                f"count={len(st.cmap)} A={0x0041 in st.cmap} smile={0x1F600 in st.cmap}"
+            )
 
 
 def main():
@@ -48,13 +61,28 @@ def main():
     base_upm = base["head"].unitsPerEm
     scale = emoji_upm / base_upm
 
+    b_os2 = base["OS/2"]
     print(f"Emoji UPM: {emoji_upm}, Base UPM: {base_upm}, Scale: {scale:.4f}")
-    print("Emoji tables before:", sorted(emoji.keys()))
-    print("Base tables before:", sorted(base.keys()))
     print(f"Original CBDT: {orig_cbdt_bytes:,} bytes | CBLC: {orig_cblc_bytes:,} bytes")
+    print(
+        f"Base OS/2: v={b_os2.version}, weight={b_os2.usWeightClass}, "
+        f"width={b_os2.usWidthClass}, fsSelection={b_os2.fsSelection:#x}, "
+        f"macStyle={base['head'].macStyle:#x}"
+    )
+    print("Base name (1,2,4,6,16,17):")
+    for rec in base["name"].names:
+        if rec.nameID in (1, 2, 4, 6, 16, 17):
+            try:
+                val = rec.toUnicode()
+            except Exception:
+                val = repr(rec.string)
+            print(
+                f"  ID {rec.nameID} (p={rec.platformID}, e={rec.platEncID}, "
+                f"l={rec.langID:#x}): {val}"
+            )
 
     if "glyf" not in base or "loca" not in base:
-        raise RuntimeError("Font base tidak memiliki tabel glyf/loca (bukan TrueType).")
+        raise RuntimeError("Font base tidak memiliki tabel glyf/loca.")
     if "CBDT" not in emoji or "CBLC" not in emoji:
         raise RuntimeError("Font emoji tidak memiliki tabel CBDT/CBLC.")
 
@@ -62,7 +90,7 @@ def main():
     base_order = list(base.getGlyphOrder())
     existing = set(orig_order)
 
-    # WAJIB: decompile tabel yg bergantung pada numGlyphs/glyphOrder SEBELUM diubah
+    # WAJIB: decompile tabel yg bergantung pada numGlyphs SEBELUM diubah
     emoji_hmtx = emoji["hmtx"].metrics
     emoji_vmtx = emoji["vmtx"].metrics if "vmtx" in emoji else None
     emoji_cmap = dict(emoji.getBestCmap() or {})
@@ -70,10 +98,8 @@ def main():
     if "post" in emoji:
         _ = emoji["post"].formatType
 
-    print(
-        f"Original emoji glyphs: {len(orig_order)} | "
-        f"hhea.numberOfHMetrics: {emoji['hhea'].numberOfHMetrics}"
-    )
+    dump_cmap_info("Emoji BEFORE", emoji)
+    dump_cmap_info("Base BEFORE", base)
 
     # Beri prefix pada glyph teks agar tidak bentrok dengan nama glyph emoji
     name_map = {".notdef": ".notdef"}
@@ -108,9 +134,14 @@ def main():
     emoji["glyf"] = glyf
     emoji["loca"] = newTable("loca")
     emoji["head"].indexToLocFormat = 1
-    emoji["head"].macStyle = base["head"].macStyle
+    # Paksa macStyle = 0 (Regular) agar theme engine Android/XOS mau memakainya sbg font utama
+    emoji["head"].macStyle = 0
 
-    # Upgrade maxp ke TrueType v1.0 agar tabel glyf/loca valid
+    # Salin tabel gasp dari font teks bila tersedia (bantu anti-aliasing di Android)
+    if "gasp" in base:
+        emoji["gasp"] = copy.deepcopy(base["gasp"])
+
+    # Upgrade maxp ke TrueType v1.0
     maxp = newTable("maxp")
     maxp.tableVersion = 0x00010000
     maxp.numGlyphs = len(new_order)
@@ -140,7 +171,7 @@ def main():
         for _, new_gname in added_pairs:
             emoji_vmtx[new_gname] = default_vm
 
-    # Gabungkan cmap: ASCII dasar & nbspace diprioritaskan ke font teks
+    # Gabungkan cmap
     overlaps = sorted(set(emoji_cmap.keys()) & set(base_cmap.keys()))
     print(f"Overlapping codepoints ({len(overlaps)}):", [hex(c) for c in overlaps[:40]])
 
@@ -182,7 +213,7 @@ def main():
         st4.cmap = merged_bmp
         emoji["cmap"].tables.append(st4)
 
-    # Gunakan post format 3.0 agar ringkas & aman di Android
+    # Gunakan post format 3.0
     if "post" in emoji:
         post = emoji["post"]
         post.formatType = 3.0
@@ -192,7 +223,7 @@ def main():
             post.underlinePosition = round(base["post"].underlinePosition * scale)
             post.underlineThickness = max(1, round(base["post"].underlineThickness * scale))
 
-    # Gabungkan metrik vertikal & bit Unicode OS/2
+    # Gabungkan metrik vertikal & klasifikasi OS/2 (paksa Regular weight 400)
     e_hhea = emoji["hhea"]
     b_hhea = base["hhea"]
     e_hhea.ascent = max(e_hhea.ascent, round(b_hhea.ascent * scale))
@@ -200,15 +231,16 @@ def main():
     e_hhea.lineGap = max(e_hhea.lineGap, round(b_hhea.lineGap * scale))
 
     e_os2 = emoji["OS/2"]
-    b_os2 = base["OS/2"]
     e_os2.sTypoAscender = max(e_os2.sTypoAscender, round(b_os2.sTypoAscender * scale))
     e_os2.sTypoDescender = min(e_os2.sTypoDescender, round(b_os2.sTypoDescender * scale))
     e_os2.usWinAscent = max(e_os2.usWinAscent, round(b_os2.usWinAscent * scale))
     e_os2.usWinDescent = max(e_os2.usWinDescent, round(b_os2.usWinDescent * scale))
-    e_os2.usWeightClass = b_os2.usWeightClass
-    e_os2.usWidthClass = b_os2.usWidthClass
-    e_os2.fsSelection = b_os2.fsSelection
+    e_os2.usWeightClass = 400
+    e_os2.usWidthClass = 5
+    e_os2.fsSelection = 0x0040  # REGULAR saja
     e_os2.fsType = 0
+    e_os2.sFamilyClass = b_os2.sFamilyClass
+    e_os2.panose = copy.deepcopy(b_os2.panose)
 
     if e_os2.version >= 2 and b_os2.version >= 2:
         e_os2.sxHeight = round(b_os2.sxHeight * scale)
@@ -220,20 +252,21 @@ def main():
         for attr in ("ulCodePageRange1", "ulCodePageRange2"):
             setattr(e_os2, attr, getattr(e_os2, attr) | getattr(b_os2, attr))
 
-    # Beri nama unik agar tidak bentrok cache font di zFont 3 / XOS
-    family = "iOS Bold Emoji 264"
-    subfamily = "Bold" if b_os2.usWeightClass >= 600 else "Regular"
-    full_name = f"{family} {subfamily}" if subfamily != "Regular" else family
-    ps_name = "iOSBoldEmoji264-Bold" if subfamily == "Bold" else "iOSBoldEmoji264"
+    # Bersihkan name ID lama & beri nama unik Regular agar tidak bentrok cache XOS/zFont
+    family = "iOS Bold Emoji 264 R1"
+    subfamily = "Regular"
+    ps_name = "iOSBoldEmoji264R1-Regular"
 
     name_table = emoji["name"]
     name_table.removeNames(platformID=1)
+    for nid in (1, 2, 3, 4, 5, 6, 16, 17, 18, 21, 22):
+        name_table.removeNames(nameID=nid)
     for name_id, val in {
         1: family,
         2: subfamily,
-        3: f"1.000;{ps_name}",
-        4: full_name,
-        5: "Version 1.000",
+        3: f"1.001;{ps_name}",
+        4: family,
+        5: "Version 1.001",
         6: ps_name,
         16: family,
         17: subfamily,
@@ -244,21 +277,42 @@ def main():
     print(f"Saving merged font to {OUT_FONT}...")
     emoji.save(OUT_FONT)
 
-    # Verifikasi ulang file hasil merge
+    # Verifikasi penuh hasil merge
     size_mb = os.path.getsize(OUT_FONT) / (1024 * 1024)
     verify = TTFont(OUT_FONT)
     new_cbdt_bytes = len(verify.getTableData("CBDT"))
     new_cblc_bytes = len(verify.getTableData("CBLC"))
     v_cmap = verify.getBestCmap() or {}
+    v_maxp = verify["maxp"]
+    v_os2 = verify["OS/2"]
 
     print(f"Output size: {size_mb:.2f} MB")
     print("Output tables:", sorted(verify.keys()))
-    print(f"Output maxp: v{verify['maxp'].tableVersion:#x}, numGlyphs={verify['maxp'].numGlyphs}")
+    print(
+        f"Output maxp: v{v_maxp.tableVersion:#x}, numGlyphs={v_maxp.numGlyphs}, "
+        f"maxPoints={v_maxp.maxPoints}, maxContours={v_maxp.maxContours}, "
+        f"maxCompPts={v_maxp.maxCompositePoints}, maxCompC={v_maxp.maxCompositeContours}"
+    )
+    print(
+        f"Output OS/2: weight={v_os2.usWeightClass}, fsSelection={v_os2.fsSelection:#x}, "
+        f"macStyle={verify['head'].macStyle:#x}"
+    )
     print(f"Verified CBDT: {new_cbdt_bytes:,} bytes (match={new_cbdt_bytes == orig_cbdt_bytes})")
     print(f"Verified CBLC: {new_cblc_bytes:,} bytes (match={new_cblc_bytes == orig_cblc_bytes})")
-    print(f"Merged cmap count: {len(v_cmap)}")
+    dump_cmap_info("Output AFTER", verify)
 
-    for ch in ("A", "a", "0", " ", "!", "😀", "❤", "🔥"):
+    for ch in ("A", "a", "0", " ", "!"):
+        gn = v_cmap.get(ord(ch))
+        if gn and gn in verify["glyf"]:
+            g = verify["glyf"][gn]
+            g.expand(verify["glyf"])
+            aw, lsb = verify["hmtx"][gn]
+            print(
+                f"  U+{ord(ch):04X} ({ch}) -> {gn}: contours={g.numberOfContours}, "
+                f"bbox=({getattr(g, 'xMin', None)}, {getattr(g, 'yMin', None)}, "
+                f"{getattr(g, 'xMax', None)}, {getattr(g, 'yMax', None)}), aw={aw}, lsb={lsb}"
+            )
+    for ch in ("😀", "❤", "🔥"):
         print(f"  U+{ord(ch):04X} ({ch}): {v_cmap.get(ord(ch))}")
 
 
