@@ -28,58 +28,72 @@ jobs:
       - name: Run merge
         run: python scripts/merge_emoji_base.py
 
-      - name: Check glyf, maxp & FreeType render
+      - name: Isolate scalable flag & inspect CBDT
         run: |
           python - <<'EOF'
-          import glob, freetype
+          import copy, glob, freetype
           from fontTools.ttLib import TTFont
+          from fontTools.ttLib.tables import ttProgram
 
+          print("FreeType version:", freetype.version())
           path = sorted(glob.glob("build/*.ttf"))[0]
-          print("Testing:", path)
-          tt = TTFont(path)
-          mp = tt["maxp"]
-          print(f"maxp: v={mp.tableVersion:#x} num={mp.numGlyphs} pts={mp.maxPoints} cnt={mp.maxContours} cPts={mp.maxCompositePoints} cCnt={mp.maxCompositeContours}")
-          print(f"head: flags={tt['head'].flags:#x} macStyle={tt['head'].macStyle:#x} locaFmt={tt['head'].indexToLocFormat}")
-          cmap = tt.getBestCmap() or {}
-          for ch in ("A", "a", "0", "!"):
-              gn = cmap.get(ord(ch))
-              g = tt["glyf"][gn] if gn else None
-              if g is not None:
-                  g.expand(tt["glyf"])
-                  print(f"glyf {ch!r} ({gn}): cnt={g.numberOfContours} bbox=({getattr(g,'xMin',None)},{getattr(g,'yMin',None)},{getattr(g,'xMax',None)},{getattr(g,'yMax',None)}) aw={tt['hmtx'][gn][0]}")
+          base_path = "iOS Bold Font TANN.ttf"
 
-          face = freetype.Face(path)
-          fl = face.face_flags
-          print(f"FT flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} color={bool(fl&0x4000)} strikes={len(face.available_sizes)}")
-          for i, s in enumerate(face.available_sizes):
-              print(f"  strike[{i}]: {s.width}x{s.height} x_ppem={s.x_ppem} y_ppem={s.y_ppem}")
-
-          def test(tag, lf, ch):
+          def probe(tag, p):
+              face = freetype.Face(p)
+              fl = face.face_flags
+              print(f"[{tag}] flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} mono={bool(fl&4)} color={bool(fl&0x4000)} strikes={len(face.available_sizes)}")
               try:
-                  face.load_char(ch, lf)
+                  face.set_pixel_sizes(0, 64)
+                  face.load_char("A", 0x4)
                   bm = face.glyph.bitmap
                   nz = sum(1 for b in bm.buffer if b > 0)
-                  print(f"  [{tag}] {ch!r}: {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
+                  print(f"  px64 'A': {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
               except Exception as e:
-                  print(f"  [{tag}] {ch!r}: ERR {e}")
+                  print(f"  px64 ERR: {e}")
 
+          tt = TTFont(path)
+          print(f"R1 post.isFixedPitch={tt['post'].isFixedPitch} head.flags={tt['head'].flags:#x} glyphDataFmt={tt['head'].glyphDataFormat}")
           try:
-              face.set_pixel_sizes(0, 64)
-              for ch in ("A", "0", "😀"):
-                  test("px64+COLOR", 0x4 | 0x100000, ch)
-                  test("px64+DEF", 0x4, ch)
+              s0 = tt["CBLC"].strikes[0]
+              bst = s0.bitmapSizeTable
+              fmts = sorted({sub.imageFormat for sub in s0.indexSubTables})
+              print(f"CBLC strike[0]: ppem={bst.ppemX}x{bst.ppemY} bitDepth={bst.bitDepth} flags={bst.flags} imgFormats={fmts}")
           except Exception as e:
-              print("set_pixel_sizes ERR:", e)
-          if face.available_sizes:
-              try:
-                  face.select_size(0)
-                  for ch in ("A", "😀"):
-                      test("st0+COLOR", 0x4 | 0x100000, ch)
-              except Exception as e:
-                  print("select_size ERR:", e)
-          EOF
+              print("CBLC inspect ERR:", e)
+          try:
+              sd0 = tt["CBDT"].strikeData[0]
+              gn = next(iter(sd0))
+              g = sd0[gn]
+              attrs = [a for a in dir(g) if not a.startswith("_") and not callable(getattr(g, a))]
+              raw = getattr(g, "imageData", None) or getattr(g, "data", b"")
+              print(f"CBDT sample '{gn}': type={type(g).__name__} attrs={attrs} rawLen={len(raw)} head={bytes(raw[:8]).hex()}")
+          except Exception as e:
+              print("CBDT inspect ERR:", e)
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: merged-ios-bold-emoji264
-          path: build/*.ttf
+          probe("BASE", base_path)
+          probe("R1_AS_IS", path)
+
+          t1 = TTFont(path)
+          for tag in ("CBDT", "CBLC"):
+              if tag in t1:
+                  del t1[tag]
+          t1.save("/tmp/no_cbdt.ttf")
+          probe("NO_CBDT", "/tmp/no_cbdt.ttf")
+
+          b = TTFont(base_path)
+          t2 = TTFont(path)
+          for tag in ("vhea", "vmtx"):
+              if tag in t2:
+                  del t2[tag]
+          t2["post"].isFixedPitch = 0
+          t2["head"].flags = b["head"].flags
+          nd = copy.deepcopy(b["glyf"][".notdef"])
+          if not nd.isComposite():
+              nd.program = ttProgram.Program()
+              nd.program.fromBytecode(b"")
+              t2["glyf"][".notdef"] = nd
+              t2["hmtx"][".notdef"] = b["hmtx"][".notdef"]
+          t2.save("/tmp/meta_fix.ttf")
+          probe("META_FIX_WITH_CBDT", "/tmp/meta_fix.ttf")
+          EOF
