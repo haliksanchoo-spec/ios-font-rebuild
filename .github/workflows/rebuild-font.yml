@@ -14,77 +14,211 @@ jobs:
           python-version: "3.12"
 
       - name: Install tools
-        run: pip install --upgrade pip fonttools brotli freetype-py
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq potrace
+          pip install --upgrade pip fonttools brotli freetype-py pillow numpy
 
-      - name: Download Milkota reference from v1.0-ref
+      - name: Download emoji font from Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p ref
+          mkdir -p fonts build
           RESP=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/v1.0-ref")
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/v1.0-fonts")
           ASSET_URL=$(printf '%s' "$RESP" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d['assets'][0]['browser_download_url']) if d.get('assets') else sys.exit(f'API error: {d}')")
-          curl -fL "$ASSET_URL" -o "ref/milkota.ttf"
+          curl -fL "$ASSET_URL" -o "fonts/emoji.ttf"
 
-      - name: Inspect Milkota internals & FreeType flags
+      - name: Build COLR/CPAL v0 mini-test (10 emojis)
         run: |
           python - <<'EOF'
-          import os, freetype
+          import io, os, re, subprocess, tempfile, freetype
+          import numpy as np
+          from PIL import Image
           from fontTools.ttLib import TTFont
+          from fontTools.pens.ttGlyphPen import TTGlyphPen
+          from fontTools.colorLib.builder import buildCOLR, buildCPAL
+          from fontTools.svgLib.path import SVGPath
 
-          path = "ref/milkota.ttf"
-          print(f"File size: {os.path.getsize(path)/(1024*1024):.2f} MB")
-          tt = TTFont(path)
-          print("sfntVersion:", repr(tt.sfntVersion))
-          print("Tables:", sorted(tt.keys()))
-          print(f"head: UPM={tt['head'].unitsPerEm} flags={tt['head'].flags:#x} macStyle={tt['head'].macStyle:#x} locaFmt={tt['head'].indexToLocFormat}")
-          mp = tt["maxp"]
-          print(f"maxp: v={mp.tableVersion:#x} num={mp.numGlyphs} pts={mp.maxPoints} cnt={mp.maxContours}")
-          os2 = tt["OS/2"]
-          print(f"OS/2: v={os2.version} weight={os2.usWeightClass} width={os2.usWidthClass} fsSel={os2.fsSelection:#x}")
-          print(f"post: fmt={tt['post'].formatType} isFixedPitch={tt['post'].isFixedPitch}")
+          BASE_PATH = "iOS Bold Font TANN.ttf"
+          EMOJI_PATH = "fonts/emoji.ttf"
+          OUT_PATH = "build/iOS_Bold_COLR_MiniTest.ttf"
+          os.makedirs("build", exist_ok=True)
 
-          for tag in ("CBDT", "CBLC", "sbix", "COLR", "CPAL", "SVG ", "EBDT", "EBLC"):
-              if tag in tt:
-                  print(f"  TABLE {tag!r}: {len(tt.getTableData(tag)):,} bytes")
+          # 10 emoji untuk tes mini
+          TEST_EMOJIS = [
+              "😀", "😍", "😘", "😎", "😂",
+              "❤", "🔥", "🎉", "💀", "🙏"
+          ]
+          MAX_COLORS = 10
 
-          if "CBLC" in tt:
-              for i, st in enumerate(tt["CBLC"].strikes):
-                  bst = st.bitmapSizeTable
-                  fmts = sorted({sub.imageFormat for sub in st.indexSubTables})
-                  print(f"  CBLC[{i}]: ppem={bst.ppemX}x{bst.ppemY} bitDepth={bst.bitDepth} flags={bst.flags} imgFormats={fmts}")
-          if "sbix" in tt:
-              print(f"  sbix: v={tt['sbix'].version} flags={tt['sbix'].flags:#x} strikes={list(tt['sbix'].strikes.keys())}")
-          if "COLR" in tt:
-              print(f"  COLR: version={tt['COLR'].version}")
+          base = TTFont(BASE_PATH)
+          em = TTFont(EMOJI_PATH)
+          em_cmap = em.getBestCmap() or {}
+          sd0 = em["CBDT"].strikeData[0]
+          upm = base["head"].unitsPerEm
+          png_sig = b"\x89PNG\r\n\x1a\n"
 
-          cmap = tt.getBestCmap() or {}
-          print(f"cmap count={len(cmap)}")
-          for ch in ("A", "a", "0", " ", "!", "😀", "❤", "🔥"):
-              gn = cmap.get(ord(ch))
-              info = f"U+{ord(ch):04X} ({ch}) -> {gn}"
-              if gn and "glyf" in tt and gn in tt["glyf"]:
-                  g = tt["glyf"][gn]
-                  info += f" | glyf cnt={g.numberOfContours} aw={tt['hmtx'][gn][0]}"
-              print(" ", info)
+          def trace_mask_to_glyph(mask_bool, pw, ph, upm):
+              """Convert boolean 2D mask to TrueType glyph using potrace."""
+              img = Image.fromarray(np.where(mask_bool, 0, 255).astype(np.uint8), mode="L")
+              with tempfile.NamedTemporaryFile(suffix=".pbm", delete=False) as f_pbm:
+                  pbm_path = f_pbm.name
+                  img.convert("1").save(pbm_path)
+              svg_path = pbm_path.replace(".pbm", ".svg")
+              try:
+                  subprocess.run(
+                      ["potrace", "-s", "-t", "2", "-o", svg_path, pbm_path],
+                      check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                  )
+                  with open(svg_path, "r", encoding="utf-8") as f:
+                      svg_text = f.read()
+              finally:
+                  for p in (pbm_path, svg_path):
+                      if os.path.exists(p):
+                          os.remove(p)
 
-          print("FreeType version:", freetype.version())
-          face = freetype.Face(path)
+              # Ambil transform/scale dari viewBox SVG atau gunakan ukuran piksel
+              scale = upm / max(pw, ph)
+              # y-offset agar duduk manis sejajar baseline teks
+              y_shift = -int(upm * 0.15)
+              x_shift = int((upm - pw * scale) / 2)
+
+              # Parse semua path d="..." dari output potrace SVG
+              paths = re.findall(r'<path[^>]+d="([^"]+)"', svg_text)
+              if not paths:
+                  return None
+
+              # Potrace memakai koordinat 10x dengan sumbu Y ke atas setelah transform
+              g_match = re.search(r'<g[^>]+transform="translate\(([^,]+),([^)]+)\)\s+scale\(([^,]+),([^)]+)\)"', svg_text)
+              tx, ty, sx, sy = 0.0, float(ph), 1.0, -1.0
+              if g_match:
+                  tx, ty, sx, sy = map(float, g_match.groups())
+
+              pen = TTGlyphPen(None)
+              for d in paths:
+                  svg_p = SVGPath.fromstring(f'<svg xmlns="http://www.w3.org/2000/svg"><path d="{d}"/></svg>')
+                  # Transform manual melalui custom wrapper pen
+                  class ScaledPen:
+                      def __init__(self, target):
+                          self.t = target
+                      def _pt(self, p):
+                          x = (p[0] * sx + tx) * scale + x_shift
+                          y = (p[1] * sy + ty) * scale + y_shift
+                          return (round(x), round(y))
+                      def moveTo(self, p0): self.t.moveTo(self._pt(p0))
+                      def lineTo(self, p1): self.t.lineTo(self._pt(p1))
+                      def qCurveTo(self, *pts): self.t.qCurveTo(*[self._pt(p) for p in pts])
+                      def curveTo(self, *pts):
+                          # Ubah cubic sederhana ke quadratic midpoint approximation
+                          self.t.qCurveTo(*[self._pt(p) for p in pts])
+                      def closePath(self): self.t.closePath()
+                      def endPath(self): self.t.endPath()
+                  svg_p.draw(ScaledPen(pen))
+              return pen.glyph()
+
+          glyph_order = list(base.getGlyphOrder())
+          cmap_tables = [t for t in base["cmap"].tables if t.isUnicode()]
+          glyf = base["glyf"]
+          hmtx = base["hmtx"]
+
+          color_map = {}  # glyph_name -> [(layer_glyph, color_idx), ...]
+          palette = []    # [(r, g, b, a), ...] in 0.0..1.0
+          palette_lookup = {}
+
+          def get_color_idx(rgba):
+              if rgba not in palette_lookup:
+                  palette_lookup[rgba] = len(palette)
+                  palette.append(tuple(c / 255.0 for c in rgba))
+              return palette_lookup[rgba]
+
+          built_count = 0
+          for ch in TEST_EMOJIS:
+              cp = ord(ch)
+              em_gn = em_cmap.get(cp)
+              if not em_gn or em_gn not in sd0:
+                  print(f"SKIP {ch} (U+{cp:04X}): not in emoji CBDT")
+                  continue
+              raw = getattr(sd0[em_gn], "imageData", None) or getattr(sd0[em_gn], "data", b"")
+              idx = raw.find(png_sig)
+              if idx < 0:
+                  continue
+              img = Image.open(io.BytesIO(raw[idx:])).convert("RGBA")
+              pw, ph = img.size
+              arr = np.array(img)
+              alpha_mask = arr[:, :, 3] > 60
+              if not alpha_mask.any():
+                  continue
+
+              # Quantize warna ke MAX_COLORS
+              rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
+              quant = rgb_img.quantize(colors=MAX_COLORS, method=Image.Quantize.MEDIANCUT)
+              q_arr = np.array(quant)
+              q_pal = quant.getpalette()[:MAX_COLORS * 3]
+
+              base_gn = f"colr_u{cp:04X}"
+              if base_gn not in glyph_order:
+                  glyph_order.append(base_gn)
+              empty_pen = TTGlyphPen(None)
+              glyf[base_gn] = empty_pen.glyph()
+              hmtx[base_gn] = (upm, 0)
+              for ct in cmap_tables:
+                  ct.cmap[cp] = base_gn
+
+              layers = []
+              for c_idx in range(MAX_COLORS):
+                  mask = alpha_mask & (q_arr == c_idx)
+                  if int(mask.sum()) < 8:
+                      continue
+                  r, g, b = q_pal[c_idx*3 : c_idx*3+3]
+                  c_glyph = trace_mask_to_glyph(mask, pw, ph, upm)
+                  if c_glyph is None:
+                      continue
+                  l_gn = f"{base_gn}_l{c_idx}"
+                  glyph_order.append(l_gn)
+                  glyf[l_gn] = c_glyph
+                  hmtx[l_gn] = (upm, 0)
+                  p_idx = get_color_idx((r, g, b, 255))
+                  layers.append((l_gn, p_idx))
+
+              if layers:
+                  color_map[base_gn] = layers
+                  built_count += 1
+                  print(f"OK {ch} (U+{cp:04X}): {len(layers)} vector layers")
+
+          base.setGlyphOrder(glyph_order)
+          base["CPAL"] = buildCPAL([palette])
+          base["COLR"] = buildCOLR(color_map)
+
+          # Update nama font agar tidak bentrok cache zFont 3
+          family = "iOS Bold COLR MiniTest"
+          ps_name = "iOSBoldCOLRMiniTest-Regular"
+          nt = base["name"]
+          nt.removeNames(platformID=1)
+          for nid in (1, 2, 3, 4, 5, 6, 16, 17):
+              nt.removeNames(nameID=nid)
+          for nid, val in {
+              1: family, 2: "Regular", 3: f"1.004;{ps_name}",
+              4: family, 5: "Version 1.004", 6: ps_name,
+              16: family, 17: "Regular"
+          }.items():
+              nt.setName(val, nid, 3, 1, 0x0409)
+
+          base.save(OUT_PATH)
+          size_kb = os.path.getsize(OUT_PATH) / 1024
+          print(f"\nBuilt {built_count} emojis, total palette={len(palette)} colors, saved {OUT_PATH} ({size_kb:.1f} KB)")
+
+          # Tes FreeType
+          face = freetype.Face(OUT_PATH)
           fl = face.face_flags
-          print(f"[MILKOTA] flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} mono={bool(fl&4)} color={bool(fl&0x4000)} sbix={bool(fl&0x20000)} strikes={len(face.available_sizes)}")
-          for i, s in enumerate(face.available_sizes):
-              print(f"  strike[{i}]: {s.width}x{s.height} x_ppem={s.x_ppem} y_ppem={s.y_ppem}")
-
-          try:
-              face.set_pixel_sizes(0, 64)
-              for ch, lf, lbl in [("A", 0x4, "DEF"), ("A", 0x4 | 0x100000, "COLOR"), ("😀", 0x4 | 0x100000, "COLOR")]:
-                  try:
-                      face.load_char(ch, lf)
-                      bm = face.glyph.bitmap
-                      nz = sum(1 for b in bm.buffer if b > 0)
-                      print(f"  px64+{lbl} {ch!r}: {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
-                  except Exception as e:
-                      print(f"  px64+{lbl} {ch!r}: ERR {e}")
-          except Exception as e:
-              print("  set_pixel_sizes ERR:", e)
+          print(f"[COLR_TEST] flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} color={bool(fl&0x4000)} strikes={len(face.available_sizes)}")
+          face.set_pixel_sizes(0, 64)
+          face.load_char("A", 0x4)
+          bm = face.glyph.bitmap
+          nz = sum(1 for b in bm.buffer if b > 0)
+          print(f"  px64 'A': {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
           EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colr-minitest-font
+          path: build/iOS_Bold_COLR_MiniTest.ttf
