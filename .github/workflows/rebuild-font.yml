@@ -14,7 +14,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install tools
-        run: pip install --upgrade pip fonttools brotli
+        run: pip install --upgrade pip fonttools brotli freetype-py
 
       - name: Download emoji font from Release
         env:
@@ -24,10 +24,60 @@ jobs:
           ASSET_URL=$(curl -sSL "https://api.github.com/repos/${{ github.repository }}/releases/tags/v1.0-fonts" \
             | python3 -c "import sys, json; print(json.load(sys.stdin)['assets'][0]['browser_download_url'])")
           curl -fL "$ASSET_URL" -o "fonts/emoji.ttf"
-          ls -lh fonts/
 
       - name: Run merge
         run: python scripts/merge_emoji_base.py
+
+      - name: Check glyf, maxp & FreeType render
+        run: |
+          python - <<'EOF'
+          import glob, freetype
+          from fontTools.ttLib import TTFont
+
+          path = sorted(glob.glob("build/*.ttf"))[0]
+          print("Testing:", path)
+          tt = TTFont(path)
+          mp = tt["maxp"]
+          print(f"maxp: v={mp.tableVersion:#x} num={mp.numGlyphs} pts={mp.maxPoints} cnt={mp.maxContours} cPts={mp.maxCompositePoints} cCnt={mp.maxCompositeContours}")
+          print(f"head: flags={tt['head'].flags:#x} macStyle={tt['head'].macStyle:#x} locaFmt={tt['head'].indexToLocFormat}")
+          cmap = tt.getBestCmap() or {}
+          for ch in ("A", "a", "0", "!"):
+              gn = cmap.get(ord(ch))
+              g = tt["glyf"][gn] if gn else None
+              if g is not None:
+                  g.expand(tt["glyf"])
+                  print(f"glyf {ch!r} ({gn}): cnt={g.numberOfContours} bbox=({getattr(g,'xMin',None)},{getattr(g,'yMin',None)},{getattr(g,'xMax',None)},{getattr(g,'yMax',None)}) aw={tt['hmtx'][gn][0]}")
+
+          face = freetype.Face(path)
+          fl = face.face_flags
+          print(f"FT flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} color={bool(fl&0x4000)} strikes={len(face.available_sizes)}")
+          for i, s in enumerate(face.available_sizes):
+              print(f"  strike[{i}]: {s.width}x{s.height} x_ppem={s.x_ppem} y_ppem={s.y_ppem}")
+
+          def test(tag, lf, ch):
+              try:
+                  face.load_char(ch, lf)
+                  bm = face.glyph.bitmap
+                  nz = sum(1 for b in bm.buffer if b > 0)
+                  print(f"  [{tag}] {ch!r}: {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
+              except Exception as e:
+                  print(f"  [{tag}] {ch!r}: ERR {e}")
+
+          try:
+              face.set_pixel_sizes(0, 64)
+              for ch in ("A", "0", "😀"):
+                  test("px64+COLOR", 0x4 | 0x100000, ch)
+                  test("px64+DEF", 0x4, ch)
+          except Exception as e:
+              print("set_pixel_sizes ERR:", e)
+          if face.available_sizes:
+              try:
+                  face.select_size(0)
+                  for ch in ("A", "😀"):
+                      test("st0+COLOR", 0x4 | 0x100000, ch)
+              except Exception as e:
+                  print("select_size ERR:", e)
+          EOF
 
       - uses: actions/upload-artifact@v4
         with:
