@@ -62,6 +62,19 @@ def main():
     base_order = list(base.getGlyphOrder())
     existing = set(orig_order)
 
+    # WAJIB: decompile tabel yg bergantung pada numGlyphs/glyphOrder SEBELUM diubah
+    emoji_hmtx = emoji["hmtx"].metrics
+    emoji_vmtx = emoji["vmtx"].metrics if "vmtx" in emoji else None
+    emoji_cmap = dict(emoji.getBestCmap() or {})
+    base_cmap = dict(base.getBestCmap() or {})
+    if "post" in emoji:
+        _ = emoji["post"].formatType
+
+    print(
+        f"Original emoji glyphs: {len(orig_order)} | "
+        f"hhea.numberOfHMetrics: {emoji['hhea'].numberOfHMetrics}"
+    )
+
     # Beri prefix pada glyph teks agar tidak bentrok dengan nama glyph emoji
     name_map = {".notdef": ".notdef"}
     added_pairs = []
@@ -117,21 +130,17 @@ def main():
     emoji["maxp"] = maxp
 
     # Tambahkan metrik horizontal (hmtx) & vertikal (vmtx) untuk glyph teks
-    emoji_hmtx = emoji["hmtx"].metrics
     base_hmtx = base["hmtx"].metrics
     for orig_gname, new_gname in added_pairs:
         aw, lsb = base_hmtx[orig_gname]
         emoji_hmtx[new_gname] = (max(0, round(aw * scale)), round(lsb * scale))
 
-    if "vmtx" in emoji:
-        emoji_vmtx = emoji["vmtx"].metrics
+    if emoji_vmtx is not None:
         default_vm = emoji_vmtx.get(".notdef", (emoji_upm, 0))
         for _, new_gname in added_pairs:
             emoji_vmtx[new_gname] = default_vm
 
     # Gabungkan cmap: ASCII dasar & nbspace diprioritaskan ke font teks
-    emoji_cmap = dict(emoji.getBestCmap() or {})
-    base_cmap = dict(base.getBestCmap() or {})
     overlaps = sorted(set(emoji_cmap.keys()) & set(base_cmap.keys()))
     print(f"Overlapping codepoints ({len(overlaps)}):", [hex(c) for c in overlaps[:40]])
 
