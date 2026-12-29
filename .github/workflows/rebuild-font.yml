@@ -19,10 +19,14 @@ jobs:
           pip install fonttools brotli
 
       - name: Download emoji font from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p fonts build
-          curl -fL "https://github.com/${{ github.repository }}/releases/download/v1.0-fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf" \
-            -o "fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf"
+          ASSET_URL=$(curl -sSL "https://api.github.com/repos/${{ github.repository }}/releases/tags/v1.0-fonts" \
+            | python3 -c "import sys, json; data=json.load(sys.stdin); print(data['assets'][0]['browser_download_url'])")
+          echo "Downloading: $ASSET_URL"
+          curl -fL "$ASSET_URL" -o "fonts/emoji.ttf"
           ls -lh fonts/
 
       - name: Inspect fonts
@@ -31,7 +35,7 @@ jobs:
           from fontTools.ttLib import TTFont
 
           base = TTFont("iOS Bold Font TANN.ttf")
-          emoji = TTFont("fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf")
+          emoji = TTFont("fonts/emoji.ttf")
 
           print("BASE tables:", sorted(base.keys()))
           print("EMOJI tables:", sorted(emoji.keys()))
@@ -44,7 +48,7 @@ jobs:
           from fontTools.ttLib import TTFont
 
           base = TTFont("iOS Bold Font TANN.ttf")
-          emoji = TTFont("fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf")
+          emoji = TTFont("fonts/emoji.ttf")
 
           copied = []
           for tag in ("COLR", "CPAL", "SVG ", "sbix"):
