@@ -63,7 +63,6 @@ jobs:
 
           print("Extracted PNG count (total/sampled):", png_count)
 
-          # Uji 1: CPAL & COLR valid via colorLib builder
           try:
               colr_font = TTFont(base_path)
               palettes = [[(0.0, 0.0, 0.0, 1.0)]]
@@ -75,7 +74,6 @@ jobs:
           except Exception as e:
               print("COLR/CPAL build error:", e)
 
-          # Uji 2: sbix stub
           try:
               sbix_font = TTFont(base_path)
               sbix = newTable("sbix")
@@ -86,4 +84,15 @@ jobs:
               sbix_font.save("build/rebuilt-sbix-stub.ttf")
               print("Saved build/rebuilt-sbix-stub.ttf")
           except Exception as e:
-              print("
+              print("sbix build error:", e)
+
+          print("Build dir contents:", os.listdir("build"))
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: force-table-experiments
+          if-no-files-found: warn
+          path: |
+            build/*.ttf
+            build/png_sample/*.png
