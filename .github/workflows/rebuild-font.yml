@@ -35,6 +35,7 @@ jobs:
           import numpy as np
           from PIL import Image
           from fontTools.ttLib import TTFont
+          from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
           from fontTools.pens.ttGlyphPen import TTGlyphPen
           from fontTools.colorLib.builder import buildCOLR, buildCPAL
           from fontTools.svgLib.path import SVGPath
@@ -44,7 +45,6 @@ jobs:
           OUT_PATH = "build/iOS_Bold_COLR_MiniTest.ttf"
           os.makedirs("build", exist_ok=True)
 
-          # 10 emoji untuk tes mini
           TEST_EMOJIS = [
               "😀", "😍", "😘", "😎", "😂",
               "❤", "🔥", "🎉", "💀", "🙏"
@@ -58,8 +58,19 @@ jobs:
           upm = base["head"].unitsPerEm
           png_sig = b"\x89PNG\r\n\x1a\n"
 
+          # Pastikan subtable cmap format 12 (32-bit) tersedia untuk kode emoji > 0xFFFF
+          fmt4_tables = [t for t in base["cmap"].tables if t.format == 4 and t.isUnicode()]
+          fmt12_tables = [t for t in base["cmap"].tables if t.format == 12 and t.isUnicode()]
+          if not fmt12_tables:
+              c12 = CmapSubtable.newSubtable(12)
+              c12.platformID = 3
+              c12.platEncID = 10
+              c12.language = 0
+              c12.cmap = dict(base.getBestCmap() or {})
+              base["cmap"].tables.append(c12)
+              fmt12_tables = [c12]
+
           def trace_mask_to_glyph(mask_bool, pw, ph, upm):
-              """Convert boolean 2D mask to TrueType glyph using potrace."""
               img = Image.fromarray(np.where(mask_bool, 0, 255).astype(np.uint8), mode="L")
               with tempfile.NamedTemporaryFile(suffix=".pbm", delete=False) as f_pbm:
                   pbm_path = f_pbm.name
@@ -77,18 +88,14 @@ jobs:
                       if os.path.exists(p):
                           os.remove(p)
 
-              # Ambil transform/scale dari viewBox SVG atau gunakan ukuran piksel
               scale = upm / max(pw, ph)
-              # y-offset agar duduk manis sejajar baseline teks
               y_shift = -int(upm * 0.15)
               x_shift = int((upm - pw * scale) / 2)
 
-              # Parse semua path d="..." dari output potrace SVG
               paths = re.findall(r'<path[^>]+d="([^"]+)"', svg_text)
               if not paths:
                   return None
 
-              # Potrace memakai koordinat 10x dengan sumbu Y ke atas setelah transform
               g_match = re.search(r'<g[^>]+transform="translate\(([^,]+),([^)]+)\)\s+scale\(([^,]+),([^)]+)\)"', svg_text)
               tx, ty, sx, sy = 0.0, float(ph), 1.0, -1.0
               if g_match:
@@ -97,7 +104,6 @@ jobs:
               pen = TTGlyphPen(None)
               for d in paths:
                   svg_p = SVGPath.fromstring(f'<svg xmlns="http://www.w3.org/2000/svg"><path d="{d}"/></svg>')
-                  # Transform manual melalui custom wrapper pen
                   class ScaledPen:
                       def __init__(self, target):
                           self.t = target
@@ -108,21 +114,18 @@ jobs:
                       def moveTo(self, p0): self.t.moveTo(self._pt(p0))
                       def lineTo(self, p1): self.t.lineTo(self._pt(p1))
                       def qCurveTo(self, *pts): self.t.qCurveTo(*[self._pt(p) for p in pts])
-                      def curveTo(self, *pts):
-                          # Ubah cubic sederhana ke quadratic midpoint approximation
-                          self.t.qCurveTo(*[self._pt(p) for p in pts])
+                      def curveTo(self, *pts): self.t.qCurveTo(*[self._pt(p) for p in pts])
                       def closePath(self): self.t.closePath()
                       def endPath(self): self.t.endPath()
                   svg_p.draw(ScaledPen(pen))
               return pen.glyph()
 
           glyph_order = list(base.getGlyphOrder())
-          cmap_tables = [t for t in base["cmap"].tables if t.isUnicode()]
           glyf = base["glyf"]
           hmtx = base["hmtx"]
 
-          color_map = {}  # glyph_name -> [(layer_glyph, color_idx), ...]
-          palette = []    # [(r, g, b, a), ...] in 0.0..1.0
+          color_map = {}
+          palette = []
           palette_lookup = {}
 
           def get_color_idx(rgba):
@@ -149,7 +152,6 @@ jobs:
               if not alpha_mask.any():
                   continue
 
-              # Quantize warna ke MAX_COLORS
               rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
               quant = rgb_img.quantize(colors=MAX_COLORS, method=Image.Quantize.MEDIANCUT)
               q_arr = np.array(quant)
@@ -161,7 +163,12 @@ jobs:
               empty_pen = TTGlyphPen(None)
               glyf[base_gn] = empty_pen.glyph()
               hmtx[base_gn] = (upm, 0)
-              for ct in cmap_tables:
+
+              # Hanya tulis ke format 4 jika <= 0xFFFF; semua emoji selalu masuk ke format 12
+              if cp <= 0xFFFF:
+                  for ct in fmt4_tables:
+                      ct.cmap[cp] = base_gn
+              for ct in fmt12_tables:
                   ct.cmap[cp] = base_gn
 
               layers = []
@@ -189,7 +196,6 @@ jobs:
           base["CPAL"] = buildCPAL([palette])
           base["COLR"] = buildCOLR(color_map)
 
-          # Update nama font agar tidak bentrok cache zFont 3
           family = "iOS Bold COLR MiniTest"
           ps_name = "iOSBoldCOLRMiniTest-Regular"
           nt = base["name"]
@@ -207,7 +213,6 @@ jobs:
           size_kb = os.path.getsize(OUT_PATH) / 1024
           print(f"\nBuilt {built_count} emojis, total palette={len(palette)} colors, saved {OUT_PATH} ({size_kb:.1f} KB)")
 
-          # Tes FreeType
           face = freetype.Face(OUT_PATH)
           fl = face.face_flags
           print(f"[COLR_TEST] flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} color={bool(fl&0x4000)} strikes={len(face.available_sizes)}")
