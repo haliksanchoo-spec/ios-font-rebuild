@@ -1,0 +1,62 @@
+name: Rebuild Font
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          pip install --upgrade pip
+          pip install fonttools brotli
+
+      - name: Download emoji font from Release
+        run: |
+          mkdir -p fonts build
+          curl -fL "https://github.com/${{ github.repository }}/releases/download/v1.0-fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf" \
+            -o "fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf"
+          ls -lh fonts/
+
+      - name: Inspect fonts
+        run: |
+          python - <<'EOF'
+          from fontTools.ttLib import TTFont
+
+          base = TTFont("iOS Bold Font TANN.ttf")
+          emoji = TTFont("fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf")
+
+          print("BASE tables:", sorted(base.keys()))
+          print("EMOJI tables:", sorted(emoji.keys()))
+          print("EMOJI cmap count:", len(emoji.getBestCmap() or {}))
+          EOF
+
+      - name: Rebuild attempt (COLR/CPAL/SVG/sbix fallback)
+        run: |
+          python - <<'EOF'
+          from fontTools.ttLib import TTFont
+
+          base = TTFont("iOS Bold Font TANN.ttf")
+          emoji = TTFont("fonts/iOS_26.4_EMOJIS_-_ANSHUL.ttf")
+
+          copied = []
+          for tag in ("COLR", "CPAL", "SVG ", "sbix"):
+              if tag in emoji:
+                  base[tag] = emoji[tag]
+                  copied.append(tag)
+
+          print("Copied non-CBLC tables:", copied)
+          base.save("build/iOS_Bold_Emoji264_rebuilt.ttf")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rebuilt-font
+          path: build/*.ttf
