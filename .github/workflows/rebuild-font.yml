@@ -20,7 +20,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p fonts build
+          mkdir -p fonts build build/out build/upload
           RESP=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/v1.0-fonts")
           ASSET_URL=$(printf '%s' "$RESP" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d['assets'][0]['browser_download_url']) if d.get('assets') else sys.exit(f'API error: {d}')")
@@ -29,27 +29,101 @@ jobs:
       - name: Run merge
         run: python scripts/merge_emoji_base.py
 
-      - name: Convert CBDT to sbix & test FreeType
+      - name: Test sbix flags=3 & minimal COLR fallback
         run: |
           python - <<'EOF'
-          import copy, os, struct, freetype
+          import copy, os, shutil, struct, freetype
           from fontTools.ttLib import TTFont, newTable
           from fontTools.ttLib.tables import ttProgram
           from fontTools.ttLib.tables.sbixStrike import Strike
           from fontTools.ttLib.tables.sbixGlyph import Glyph as SbixGlyph
+          from fontTools.colorLib.builder import buildCOLR, buildCPAL
 
           IN_PATH = "build/iOS_Bold_Emoji264_R1.ttf"
           BASE_PATH = "iOS Bold Font TANN.ttf"
-          OUT_PATH = "build/iOS_Bold_Emoji264_SBIX.ttf"
+          OUT_DIR = "build/out"
+          UP_DIR = "build/upload"
+          os.makedirs(OUT_DIR, exist_ok=True)
+          os.makedirs(UP_DIR, exist_ok=True)
 
-          tt = TTFont(IN_PATH)
+          def apply_meta_fix(tt, base):
+              for tag in ("vhea", "vmtx"):
+                  if tag in tt:
+                      del tt[tag]
+              tt["post"].isFixedPitch = 0
+              tt["head"].flags = base["head"].flags
+              nd = copy.deepcopy(base["glyf"][".notdef"])
+              if nd.numberOfContours > 0:
+                  nd.program = ttProgram.Program()
+                  nd.program.fromBytecode(b"")
+              tt["glyf"][".notdef"] = nd
+              tt["hmtx"][".notdef"] = base["hmtx"][".notdef"]
+
+          def set_name(tt, family, ps_name):
+              nt = tt["name"]
+              nt.removeNames(platformID=1)
+              for nid in (1, 2, 3, 4, 5, 6, 16, 17):
+                  nt.removeNames(nameID=nid)
+              for nid, val in {
+                  1: family,
+                  2: "Regular",
+                  3: f"1.003;{ps_name}",
+                  4: family,
+                  5: "Version 1.003",
+                  6: ps_name,
+                  16: family,
+                  17: "Regular",
+              }.items():
+                  nt.setName(val, nid, 3, 1, 0x0409)
+
+          def add_dummy_colr(tt):
+              cmap = tt.getBestCmap() or {}
+              target = cmap.get(0x20, ".notdef")
+              tt["CPAL"] = buildCPAL([[(0.0, 0.0, 0.0, 0.0)]])
+              tt["COLR"] = buildCOLR({target: [(target, 0)]})
+              return target
+
+          def probe(tag, path):
+              face = freetype.Face(path)
+              fl = face.face_flags
+              scalable = bool(fl & 1)
+              print(
+                  f"[{tag}] flags={fl:#x} scalable={scalable} fixed={bool(fl&2)} "
+                  f"color={bool(fl&0x4000)} sbix={bool(fl&0x20000)} "
+                  f"sbix_ov={bool(fl&0x40000)} strikes={len(face.available_sizes)}"
+              )
+              ok = False
+              try:
+                  face.set_pixel_sizes(0, 64)
+                  for ch, lf, lbl in [
+                      ("A", 0x4, "DEF"),
+                      ("A", 0x4 | 0x100000, "COLOR"),
+                      ("0", 0x4, "DEF"),
+                      ("😀", 0x4 | 0x100000, "COLOR"),
+                  ]:
+                      try:
+                          face.load_char(ch, lf)
+                          bm = face.glyph.bitmap
+                          nz = sum(1 for b in bm.buffer if b > 0)
+                          print(f"  px64+{lbl} {ch!r}: {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
+                          if ch == "A" and lbl == "COLOR" and nz > 0:
+                              ok = True
+                      except Exception as e:
+                          print(f"  px64+{lbl} {ch!r}: ERR {e}")
+              except Exception as e:
+                  print(f"  set_pixel_sizes ERR: {e}")
+              if scalable and ok:
+                  shutil.copy2(path, os.path.join(UP_DIR, os.path.basename(path)))
+                  print(f"  >>> READY_TO_TEST: {os.path.basename(path)}")
+
           base = TTFont(BASE_PATH)
 
+          # 1. SBIX_F3 (sbix.flags = 3)
+          tt = TTFont(IN_PATH)
           cblc_strike = tt["CBLC"].strikes[0]
           bst = cblc_strike.bitmapSizeTable
           ppem = int(bst.ppemX)
           default_oy = int(bst.hori.descender)
-          print(f"CBLC ppem={ppem} hori.asc={bst.hori.ascender} hori.desc={bst.hori.descender}")
 
           big_metrics = {}
           for sub in cblc_strike.indexSubTables:
@@ -61,45 +135,32 @@ jobs:
           sd0 = tt["CBDT"].strikeData[0]
           sbix = newTable("sbix")
           sbix.version = 1
-          sbix.flags = 1
+          sbix.flags = 3
           strike = Strike(ppem=ppem, resolution=72)
           strike.glyphs = {}
-
-          converted = 0
-          skipped = 0
           png_sig = b"\x89PNG\r\n\x1a\n"
-          metric_src = {}
-          samples = []
 
           for gname, g in sd0.items():
               raw = getattr(g, "imageData", None) or getattr(g, "data", b"")
               idx = raw.find(png_sig)
               if idx < 0:
-                  skipped += 1
                   continue
               png = bytes(raw[idx:])
               if len(png) < 24:
-                  skipped += 1
                   continue
-              pw, ph = struct.unpack(">II", png[16:24])
-
+              _, ph = struct.unpack(">II", png[16:24])
               if getattr(g, "metrics", None) is not None:
                   m = g.metrics
                   ox = int(m.BearingX) if hasattr(m, "BearingX") else int(m.bearingX)
                   by = int(m.BearingY) if hasattr(m, "BearingY") else int(m.bearingY)
                   oy = by - ph
-                  src = "cbdt"
               elif gname in big_metrics:
                   bm = big_metrics[gname]
                   ox = int(bm.horiBearingX)
                   oy = int(bm.horiBearingY) - ph
-                  src = "cblc"
               else:
                   ox = 0
                   oy = default_oy
-                  src = "desc"
-
-              metric_src[src] = metric_src.get(src, 0) + 1
               sg = SbixGlyph()
               sg.glyphName = gname
               sg.originOffsetX = ox
@@ -107,78 +168,48 @@ jobs:
               sg.graphicType = "png "
               sg.imageData = png
               strike.glyphs[gname] = sg
-              converted += 1
-              if gname in ("u1F600", "exclamdbl", "uni2764", "u1F525") or len(samples) < 3:
-                  samples.append((gname, pw, ph, ox, oy, src, len(png)))
 
           sbix.strikes = {ppem: strike}
-          print(f"Converted PNGs: {converted}, skipped: {skipped}, metric_src={metric_src}")
-          for s in samples[:6]:
-              print(f"  sample {s[0]}: {s[1]}x{s[2]} offset=({s[3]},{s[4]}) src={s[5]} bytes={s[6]}")
-
-          for tag in ("CBDT", "CBLC", "vhea", "vmtx"):
+          for tag in ("CBDT", "CBLC"):
               if tag in tt:
                   del tt[tag]
           tt["sbix"] = sbix
-          tt["post"].isFixedPitch = 0
-          tt["head"].flags = base["head"].flags
+          apply_meta_fix(tt, base)
+          set_name(tt, "iOS Bold Emoji 264 SBIX3", "iOSBoldEmoji264SBIX3-Regular")
+          p_sbix3 = os.path.join(OUT_DIR, "iOS_Bold_Emoji264_SBIX3.ttf")
+          tt.save(p_sbix3)
+          probe("SBIX_F3", p_sbix3)
 
-          nd = copy.deepcopy(base["glyf"][".notdef"])
-          if nd.numberOfContours > 0:
-              nd.program = ttProgram.Program()
-              nd.program.fromBytecode(b"")
-          tt["glyf"][".notdef"] = nd
-          tt["hmtx"][".notdef"] = base["hmtx"][".notdef"]
-
-          family = "iOS Bold Emoji 264 SBIX"
-          subfamily = "Regular"
-          ps_name = "iOSBoldEmoji264SBIX-Regular"
-          name_table = tt["name"]
-          name_table.removeNames(platformID=1)
-          for nid in (1, 2, 3, 4, 5, 6, 16, 17):
-              name_table.removeNames(nameID=nid)
-          for nid, val in {
-              1: family,
-              2: subfamily,
-              3: f"1.002;{ps_name}",
-              4: family,
-              5: "Version 1.002",
-              6: ps_name,
-              16: family,
-              17: subfamily,
-          }.items():
-              name_table.setName(val, nid, 3, 1, 0x0409)
-
-          tt.save(OUT_PATH)
-          size_mb = os.path.getsize(OUT_PATH) / (1024 * 1024)
-          print(f"Saved {OUT_PATH}: {size_mb:.2f} MB")
-
-          face = freetype.Face(OUT_PATH)
-          fl = face.face_flags
-          print(f"[SBIX] flags={fl:#x} scalable={bool(fl&1)} fixed={bool(fl&2)} mono={bool(fl&4)} color={bool(fl&0x4000)} strikes={len(face.available_sizes)}")
-          for i, s in enumerate(face.available_sizes):
-              print(f"  strike[{i}]: {s.width}x{s.height} x_ppem={s.x_ppem} y_ppem={s.y_ppem}")
-
+          # 2. SBIX_F3_COLR (sbix.flags = 3 + dummy COLR/CPAL v0)
           try:
-              face.set_pixel_sizes(0, 64)
-              for tag, lf, ch in [
-                  ("px64+DEF", 0x4, "A"),
-                  ("px64+COLOR", 0x4 | 0x100000, "A"),
-                  ("px64+DEF", 0x4, "0"),
-                  ("px64+COLOR", 0x4 | 0x100000, "😀"),
-              ]:
-                  try:
-                      face.load_char(ch, lf)
-                      bm = face.glyph.bitmap
-                      nz = sum(1 for b in bm.buffer if b > 0)
-                      print(f"  [{tag}] {ch!r}: {bm.width}x{bm.rows} nz={nz} adv={face.glyph.advance.x>>6}")
-                  except Exception as e:
-                      print(f"  [{tag}] {ch!r}: ERR {e}")
+              t2 = TTFont(p_sbix3)
+              tgt = add_dummy_colr(t2)
+              set_name(t2, "iOS Bold Emoji 264 SBIX3C", "iOSBoldEmoji264SBIX3C-Regular")
+              p_sbix3c = os.path.join(OUT_DIR, "iOS_Bold_Emoji264_SBIX3_COLR.ttf")
+              t2.save(p_sbix3c)
+              print(f"Dummy COLR target: {tgt}")
+              probe("SBIX_F3_COLR", p_sbix3c)
           except Exception as e:
-              print("  set_pixel_sizes ERR:", e)
+              print("SBIX_F3_COLR ERR:", e)
+
+          # 3. CBDT_COLR (CBDT/CBLC asli + meta fix + dummy COLR/CPAL v0)
+          try:
+              t3 = TTFont(IN_PATH)
+              apply_meta_fix(t3, base)
+              tgt = add_dummy_colr(t3)
+              set_name(t3, "iOS Bold Emoji 264 CBDTC", "iOSBoldEmoji264CBDTC-Regular")
+              p_cbdtc = os.path.join(OUT_DIR, "iOS_Bold_Emoji264_CBDTC.ttf")
+              t3.save(p_cbdtc)
+              print(f"Dummy COLR target: {tgt}")
+              probe("CBDT_COLR", p_cbdtc)
+          except Exception as e:
+              print("CBDT_COLR ERR:", e)
+
+          print("Uploaded candidates:", sorted(os.listdir(UP_DIR)))
           EOF
 
       - uses: actions/upload-artifact@v4
         with:
-          name: merged-ios-bold-emoji264-sbix
-          path: build/iOS_Bold_Emoji264_SBIX.ttf
+          name: ready-to-test-fonts
+          path: build/upload/*.ttf
+          if-no-files-found: ignore
