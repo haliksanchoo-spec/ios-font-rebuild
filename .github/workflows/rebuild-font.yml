@@ -1,4 +1,4 @@
-name: Rebuild Font Force Tables
+name: Merge Emoji Base
 
 on:
   workflow_dispatch:
@@ -14,85 +14,22 @@ jobs:
           python-version: "3.12"
 
       - name: Install tools
-        run: |
-          pip install --upgrade pip
-          pip install fonttools brotli pillow
+        run: pip install --upgrade pip fonttools brotli
 
       - name: Download emoji font from Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p fonts build build/png_sample
+          mkdir -p fonts build
           ASSET_URL=$(curl -sSL "https://api.github.com/repos/${{ github.repository }}/releases/tags/v1.0-fonts" \
-            | python3 -c "import sys, json; data=json.load(sys.stdin); print(data['assets'][0]['browser_download_url'])")
-          echo "Downloading: $ASSET_URL"
+            | python3 -c "import sys, json; print(json.load(sys.stdin)['assets'][0]['browser_download_url'])")
           curl -fL "$ASSET_URL" -o "fonts/emoji.ttf"
           ls -lh fonts/
 
-      - name: Extract CBDT sample & test table injection
-        run: |
-          python - <<'EOF'
-          import os
-          from fontTools.colorLib.builder import buildCOLR, buildCPAL
-          from fontTools.ttLib import TTFont, newTable
-
-          base_path = "iOS Bold Font TANN.ttf"
-          emoji_path = "fonts/emoji.ttf"
-
-          base = TTFont(base_path)
-          emoji = TTFont(emoji_path)
-
-          print("BASE tables:", sorted(base.keys()))
-          print("EMOJI tables:", sorted(emoji.keys()))
-          print("EMOJI cmap count:", len(emoji.getBestCmap() or {}))
-
-          png_count = 0
-          try:
-              cbdt = emoji.get("CBDT")
-              if cbdt and hasattr(cbdt, "strikeData"):
-                  for strike in cbdt.strikeData:
-                      for glyph_name, data in strike.items():
-                          raw = getattr(data, "data", None)
-                          if raw and raw[:8] == b"\x89PNG\r\n\x1a\n":
-                              if png_count < 10:
-                                  with open(f"build/png_sample/{glyph_name}.png", "wb") as f:
-                                      f.write(raw)
-                              png_count += 1
-          except Exception as e:
-              print("CBDT extract warning:", e)
-
-          print("Extracted PNG count (total/sampled):", png_count)
-
-          try:
-              colr_font = TTFont(base_path)
-              palettes = [[(0.0, 0.0, 0.0, 1.0)]]
-              color_layers = {}
-              colr_font["CPAL"] = buildCPAL(palettes)
-              colr_font["COLR"] = buildCOLR(color_layers)
-              colr_font.save("build/rebuilt-colr-stub.ttf")
-              print("Saved build/rebuilt-colr-stub.ttf")
-          except Exception as e:
-              print("COLR/CPAL build error:", e)
-
-          try:
-              sbix_font = TTFont(base_path)
-              sbix = newTable("sbix")
-              sbix.version = 1
-              sbix.flags = 1
-              sbix.strikes = {}
-              sbix_font["sbix"] = sbix
-              sbix_font.save("build/rebuilt-sbix-stub.ttf")
-              print("Saved build/rebuilt-sbix-stub.ttf")
-          except Exception as e:
-              print("sbix build error:", e)
-
-          print("Build dir contents:", os.listdir("build"))
-          EOF
+      - name: Run merge
+        run: python scripts/merge_emoji_base.py
 
       - uses: actions/upload-artifact@v4
         with:
-          name: force-table-experiments
-          if-no-files-found: warn
-          path: |
-            build/*.ttf
-            build/png_sample/*.png
+          name: merged-ios-bold-emoji264
+          path: build/*.ttf
